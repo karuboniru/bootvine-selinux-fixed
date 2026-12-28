@@ -1,9 +1,11 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use super::{Activity, BootTracker, FailureCause, JobResult, JobType, RunEnding, UnitFacts};
 use crate::phases::console_handover::DisplayHandoff;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BootChange {
     TrackUnit {
         facts: UnitFacts,

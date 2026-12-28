@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::info;
 use zeroize::Zeroizing;
 
@@ -36,6 +37,18 @@ impl From<&str> for Passphrase {
 impl fmt::Debug for Passphrase {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Passphrase(<hidden>)")
+    }
+}
+
+impl Serialize for Passphrase {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.expose())
+    }
+}
+
+impl<'de> Deserialize<'de> for Passphrase {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|text| Self(Zeroizing::new(text)))
     }
 }
 

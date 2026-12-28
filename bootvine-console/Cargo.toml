@@ -19,6 +19,9 @@ default = ["fontconfig"]
 fontconfig = ["dep:yeslogic-fontconfig-sys", "dep:dlib"]
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+zeroize = "1.9.1"
 bootvine-screen = { version = "0.5.0", path = "../bootvine-screen" }
 bootvine-service-manager = { version = "0.5.0", path = "../bootvine-service-manager" }
 clap = { version = "4.6.7", default-features = false, features = [

@@ -1,3 +1,4 @@
+mod backend;
 pub mod console_takeover;
 #[cfg(feature = "fontconfig")]
 pub mod fontconfig_library;

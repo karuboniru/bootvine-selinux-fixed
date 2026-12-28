@@ -103,15 +103,3 @@ pub(crate) fn activate_virtual_console(terminal: BorrowedFd<'_>, number: u16) ->
         )
     }
 }
-
-// Exiting as the controlling session leader would hang up the host viewer's
-// already-open tty12 descriptors. Detach before acknowledging the transfer.
-#[expect(unsafe_code, reason = "rustix has no TIOCNOTTY wrapper")]
-pub(super) fn detach_controlling_terminal() -> std::io::Result<()> {
-    const TIOCNOTTY: Opcode = 0x5422;
-    // TIOCNOTTY sends SIGHUP to our foreground process group.
-    let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    // SAFETY: TIOCNOTTY takes no pointer and ignores the third argument.
-    unsafe { ioctl(stdin(), IntegerSetter::<TIOCNOTTY>::new_usize(0)) }?;
-    Ok(())
-}

@@ -16,8 +16,7 @@ ExecCondition=/usr/bin/bootvine boot-in-progress
 ExecStartPre=/usr/bin/bootvine save-console-state
 ExecStart=@/usr/bin/bootvine @bootvine
 ExecStopPost=/usr/bin/bootvine restore-console-state --status-output unless-clean-exit
-# Only the viewer acquires the controlling terminal. ExecStopPost must not
-# acquire and hang up the VT after the host viewer has taken over.
+# Only the viewer acquires the controlling terminal, including after switch-root.
 StandardInput=file:/dev/tty12
 StandardOutput=file:/dev/tty12
 StandardError=journal

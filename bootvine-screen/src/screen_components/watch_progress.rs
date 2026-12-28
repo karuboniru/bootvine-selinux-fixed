@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::screen_components::{
@@ -28,7 +29,7 @@ pub enum WatchProgressMessage {
     DeadlinePassed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusRelease {
     AtShutdown,
     Immediately,

@@ -122,6 +122,7 @@ impl KernelConsole {
     pub(super) fn pass_to_host(&mut self) {
         if let Self::Quieted(quiet) = self {
             quiet.restore_on_drop = false;
+            *self = Self::LeftAsIs;
         }
     }
 

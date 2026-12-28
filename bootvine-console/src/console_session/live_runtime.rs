@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf, rc::Rc};
+use std::{future::Future, rc::Rc, time::Duration};
 
 use bootvine_screen::{
     boot_model::{BootChange, BootTracker, ConsolePrompt, Phase, Scope},
@@ -6,10 +6,9 @@ use bootvine_screen::{
     screen_components::{
         boot_screen::BootScreen,
         console_claim::{ConsoleClaim, ConsoleMessage, Foreground, ForegroundOutcome, OwnConsole},
-        password_request::PasswordAnswer,
         prompt::{Prompt, PromptMessage},
         screen_application::{BootWatch, Command, Message},
-        watch_progress::WatchProgress,
+        watch_progress::{StatusRelease, WatchProgress},
     },
     screen_settings::{color_scheme::Colors, config_file::Timing},
 };
@@ -19,9 +18,11 @@ use bootvine_service_manager::{
 };
 use futures::{
     Stream, StreamExt,
+    lock::Mutex,
     stream::{self, select},
 };
 use rustix::stdio::stdin;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tracing::{info, warn};
 
 use crate::{
@@ -30,6 +31,7 @@ use crate::{
             BOOTVINE_TERMINAL_NUMBER, HeldTerminal, KernelConsole, StdinTerminal, console_look,
             keep_raw_mode,
         },
+        handoff::{self, Event, Request},
         origin_reading::read_boot_origin,
         screen_loop::{Performed, ScreenInputs},
         stream_sources::{
@@ -43,6 +45,8 @@ use crate::{
         viewer_succession::recorded_finished_phases,
     },
 };
+
+type Proxy = Rc<Mutex<Option<OwnedWriteHalf>>>;
 
 enum ConsoleContents {
     Watched(Rc<ConsoleContentWatch>),
@@ -98,6 +102,7 @@ pub struct LiveSettings {
 
 pub struct LiveRuntime<Manager: ServiceManager> {
     service_manager: Manager,
+    proxy: Option<Proxy>,
     scope: Scope,
     stdin_terminal: StdinTerminal,
     held_terminal: HeldTerminal,
@@ -116,36 +121,43 @@ impl From<&HeldTerminal> for Foreground {
     }
 }
 
-enum ManagerRequest {
-    AnswerPassword {
-        file: PathBuf,
-        answer: PasswordAnswer,
-    },
-    ConsoleSuccessor,
-    DisplayManager,
+async fn request_host(proxy: &Proxy, request: &Request) -> Result<(), ConsoleSessionError> {
+    // A cancelled write may have sent a partial frame. Never reuse it.
+    let mut slot = proxy.lock().await;
+    let mut writer = slot
+        .take()
+        .ok_or(std::io::ErrorKind::BrokenPipe)
+        .map_err(std::io::Error::from)?;
+    handoff::send(&mut writer, request).await?;
+    *slot = Some(writer);
+    Ok(())
 }
 
 async fn ask_manager<Manager: ServiceManager>(
     service_manager: Manager,
-    request: ManagerRequest,
+    proxy: Option<Proxy>,
+    request: Request,
 ) -> ManagerMessages<Manager> {
+    if let Some(proxy) = proxy {
+        request_host(&proxy, &request).await?;
+        return Ok(Vec::new());
+    }
     Ok(vec![match request {
-        ManagerRequest::AnswerPassword { file, answer } => {
-            match service_manager.answer_password(answer).await {
-                Ok(()) => {
-                    info!(path = %file.display(), "answered a password prompt");
-                    Message::Prompt(PromptMessage::AnswerDelivered(file))
-                }
-                Err(error) => {
-                    warn!(path = %file.display(), error = %error, "cannot answer the password prompt");
-                    Message::Prompt(PromptMessage::AnswerUndelivered(file))
-                }
+        Request::Finish(_) => unreachable!("only the proxy receives a finish message"),
+        Request::Answer(file, answer) => match service_manager.answer_password(answer).await {
+            Ok(()) => {
+                info!(path = %file.display(), "answered a password prompt");
+                Message::Prompt(PromptMessage::AnswerDelivered(file))
             }
-        }
-        ManagerRequest::ConsoleSuccessor => {
+            Err(error) => {
+                warn!(path = %file.display(), error = %error, "cannot answer the password prompt");
+                Message::Prompt(PromptMessage::AnswerUndelivered(file))
+            }
+        },
+        Request::Successor => {
             Message::ConsoleSuccessorAnswered(service_manager.console_successor().await?)
         }
-        ManagerRequest::DisplayManager => {
+        Request::Display => {
             Message::DisplayManagerAnswered(service_manager.display_manager().await?)
         }
     }])
@@ -197,6 +209,7 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         };
         let runtime = Self {
             service_manager,
+            proxy: None,
             scope: settings.scope,
             stdin_terminal,
             held_terminal,
@@ -229,7 +242,7 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         &mut self,
         command: Command,
     ) -> Performed<impl Future<Output = ManagerMessages<Manager>> + use<Manager>> {
-        let ask = |request| ask_manager(self.service_manager.clone(), request);
+        let ask = |request| ask_manager(self.service_manager.clone(), self.proxy.clone(), request);
         match command {
             Command::TakeForeground => {
                 self.held_terminal = HeldTerminal::take(self.stdin_terminal);
@@ -278,20 +291,19 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
                 Performed::Now(Vec::new())
             }
             Command::SendAnswer { file, answer } => {
-                Performed::Later(ask(ManagerRequest::AnswerPassword { file, answer }))
+                Performed::Later(ask(Request::Answer(file, answer)))
             }
-            Command::AskConsoleSuccessor => Performed::Later(ask(ManagerRequest::ConsoleSuccessor)),
-            Command::AskDisplayManagerState => {
-                Performed::Later(ask(ManagerRequest::DisplayManager))
-            }
+            Command::AskConsoleSuccessor => Performed::Later(ask(Request::Successor)),
+            Command::AskDisplayManagerState => Performed::Later(ask(Request::Display)),
         }
     }
 
-    pub fn inputs<
+    pub(super) fn inputs<
         Changes: Stream<Item = Result<Vec<BootChange>, Manager::ManagerError>> + 'static,
     >(
         &self,
         changes: Changes,
+        remote: Option<OwnedReadHalf>,
     ) -> Result<
         ScreenInputs<
             impl Stream<Item = ManagerMessages<Manager>> + use<Manager, Changes>,
@@ -302,7 +314,16 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         let boot_batches = changes.map(|batch| batch.map(|changes| vec![Message::Boot(changes)]));
         let key_batches = key_inputs()?
             .map(|batch| batch.map_err(|error| ConsoleSessionError::from(error).into()));
+        let remote_batches = stream::iter(remote).flat_map(|reader| {
+            stream::try_unfold(reader, |mut reader| async move {
+                let event: Event = handoff::receive(&mut reader)
+                    .await
+                    .map_err(ConsoleSessionError::from)?;
+                Ok::<_, Manager::ManagerError>(Some((vec![Message::from(event)], reader)))
+            })
+        });
         let system_batches = match self.scope {
+            Scope::System if self.proxy.is_some() => None,
             Scope::System => Some(select(
                 self.service_manager
                     .password_requests()
@@ -323,6 +344,17 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
             ConsoleContents::Watched(watch) => Some(console_overwrite_inputs(Rc::clone(watch))),
             ConsoleContents::Unwatched => None,
         };
+        // PID 1 and early boot programs can write while a frame is being
+        // drawn. The VCS notification then gets acknowledged with our own
+        // writes. Repair the retained VT without clearing or re-entering it.
+        let repairs = (self.proxy.is_some() && console_writes.is_some()).then(|| {
+            stream::unfold(true, |first| async move {
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Some((Message::Console(ConsoleMessage::Overwritten), false))
+            })
+        });
         let console_batches = select(
             stream::iter(terminal_switch_inputs()?).flatten(),
             stream::iter(resume_markers).flatten(),
@@ -334,18 +366,30 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         });
         Ok(ScreenInputs {
             batches: select(
-                select(boot_batches, key_batches),
+                select(select(boot_batches, remote_batches), key_batches),
                 select(stream::iter(system_batches).flatten(), console_batches),
             ),
             messages: select(
                 termination_inputs()?,
-                stream::iter(console_writes).flatten(),
+                select(
+                    stream::iter(console_writes).flatten(),
+                    stream::iter(repairs).flatten(),
+                ),
             ),
         })
     }
 
-    pub(super) fn release_console(&mut self) -> Result<(), ConsoleSessionError> {
-        self.held_terminal.leave_to_following_viewer()?;
+    pub(super) fn use_proxy(&mut self, writer: OwnedWriteHalf) {
+        self.proxy = Some(Rc::new(Mutex::new(Some(writer))));
+    }
+
+    pub(super) async fn finish_proxy(
+        &self,
+        release: StatusRelease,
+    ) -> Result<(), ConsoleSessionError> {
+        if let Some(proxy) = &self.proxy {
+            request_host(proxy, &Request::Finish(release)).await?;
+        }
         Ok(())
     }
 

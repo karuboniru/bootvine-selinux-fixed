@@ -5,7 +5,6 @@ use bootvine_screen::{
     boot_view::console_palette::ConsoleLook,
     screen_components::{
         component::Component,
-        console_claim::Refresh,
         screen_application::Message,
         watch_progress::{StatusRelease, WatchEnding, WatchProgress},
     },
@@ -16,7 +15,6 @@ use bootvine_service_manager::{
     service_manager::ServiceManager,
 };
 use futures::{
-    StreamExt,
     future::{Either, select},
     stream,
 };
@@ -55,22 +53,26 @@ async fn watch_with<Manager: ServiceManager>(
 ) -> Result<(), Manager::ManagerError> {
     let request = settings.request;
     let system_boot = settings.scope == Scope::System && request == RunRequest::Boot;
-    // The host service starts directly, without two helper processes ahead
-    // of the subscription. An active initrd viewer must always be released,
-    // even when PID 1 finishes startup before the first batch arrives.
-    let taking_over = if system_boot && std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("host") {
+    if system_boot && handoff::host() {
         save_console_state()?;
-        handoff::host()
-            && Path::new(handoff::SOCKET)
-                .try_exists()
+        if Path::new(handoff::SOCKET)
+            .try_exists()
+            .map_err(ConsoleSessionError::from)?
+            && let Some(peer) = handoff::connect()
+                .await
                 .map_err(ConsoleSessionError::from)?
-    } else {
-        false
-    };
-    if system_boot
-        && !taking_over
-        && service_manager.boot_progress().await? == BootProgress::Finished
-    {
+        {
+            return service_manager
+                .clone()
+                .quiet_status_output_during(super::backend::serve(
+                    service_manager,
+                    peer,
+                    settings.target.clone(),
+                ))
+                .await;
+        }
+    }
+    if system_boot && service_manager.boot_progress().await? == BootProgress::Finished {
         info!("boot already finished, leaving the console alone");
         return Ok(());
     }
@@ -111,27 +113,7 @@ async fn watch_on_console<Manager: ServiceManager>(
     } else {
         None
     };
-    let mut changes =
-        Box::pin(service_manager.boot_changes(phase, settings.scope, settings.target.clone()));
-    // Keep the subscribed connection and its buffered events. No terminal
-    // ownership changes until the host has fetched its complete first batch.
-    let mut first = None;
-    let inherited = if handoff::host()
-        && phase == Phase::StageTwoModuleLoading
-        && Path::new(handoff::SOCKET)
-            .try_exists()
-            .map_err(ConsoleSessionError::from)?
-    {
-        first = Some(changes.next().await.transpose()?.ok_or_else(|| {
-            ConsoleSessionError::from(io::Error::other("host feed ended before takeover"))
-        })?);
-        handoff::take().await.map_err(ConsoleSessionError::from)?
-    } else {
-        false
-    };
-    if inherited && let Some(batch) = &mut first {
-        handoff::align_snapshot(batch, monotonic_now());
-    }
+    let changes = service_manager.boot_changes(phase, settings.scope, settings.target.clone());
     let StartedScreen {
         mut runtime,
         mut model,
@@ -145,17 +127,9 @@ async fn watch_on_console<Manager: ServiceManager>(
             hosted_look: settings.hosted_look.clone(),
         },
     )?;
-    let inputs = runtime.inputs(stream::iter(first.map(Ok)).chain(changes))?;
-    let mut terminal = if inherited {
-        // EnterAlternateScreen would erase the frame we just inherited.
-        model.console_claim.request(Refresh::Repaint);
-        ratatui::try_init_with_options(ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fullscreen,
-        })
-    } else {
-        ratatui::try_init()
-    }
-    .map_err(ConsoleSessionError::from)?;
+    let inputs = runtime.inputs(changes, None)?;
+    let mut terminal = ratatui::try_init().map_err(ConsoleSessionError::from)?;
+    let mut proxied = false;
     let forget_own_writes = runtime.own_writes_forgetter();
     let mut outcome = run_screen(
         &mut model,
@@ -199,20 +173,32 @@ async fn watch_on_console<Manager: ServiceManager>(
                     }
                 }
             };
-            record_finished_phases(&model.boot_screen.boot_tracker.finished_phases)?;
-            crossterm::terminal::disable_raw_mode()?;
-            runtime.release_console()?;
-            // Drop may write a cursor escape. Complete it before the ACK.
-            drop(terminal);
-            super::virtual_console_ioctls::detach_controlling_terminal()?;
-            handoff::release(peer).await?;
-            Ok::<_, ConsoleSessionError>(())
+            Ok::<_, ConsoleSessionError>(peer)
         }
         .await;
         match transfer {
-            Ok(()) => return Ok(StatusRelease::ByFollowingViewer),
+            Ok(peer) => {
+                proxied = true;
+                let (reader, writer) = peer.into_split();
+                runtime.use_proxy(writer);
+                outcome = async {
+                    let inputs = runtime.inputs(stream::empty(), Some(reader))?;
+                    let drawn = runtime.own_writes_forgetter();
+                    run_screen(
+                        &mut model,
+                        inputs,
+                        |command| runtime.perform(command),
+                        |deadline, asker| abandoning_manager.password_abandoned(deadline, asker),
+                        monotonic_now,
+                        drawn,
+                        &mut terminal,
+                    )
+                    .await
+                }
+                .await;
+            }
             Err(ConsoleSessionError::Console(error)) if error.kind() == io::ErrorKind::TimedOut => {
-                warn!("host viewer did not take over, returning the console");
+                warn!("host systemd proxy did not connect, returning the console");
                 ratatui::try_restore().map_err(ConsoleSessionError::from)?;
                 std::fs::write(handoff::RESTORE, b"").map_err(ConsoleSessionError::from)?;
                 // ExecStopPost is launched by the host manager in a domain
@@ -226,6 +212,9 @@ async fn watch_on_console<Manager: ServiceManager>(
         (&outcome, &model.watch_progress)
     {
         record_finished_phases(&model.boot_screen.boot_tracker.finished_phases)?;
+        runtime
+            .finish_proxy(StatusRelease::ByFollowingViewer)
+            .await?;
         return Ok(StatusRelease::ByFollowingViewer);
     }
     let restored = ratatui::try_restore();
@@ -241,16 +230,22 @@ async fn watch_on_console<Manager: ServiceManager>(
         Ok(()) => restored.map_err(ConsoleSessionError::from)?,
     }
     print_shell_summary(&model, monotonic_now()).map_err(ConsoleSessionError::from)?;
-    match mem::replace(&mut model.watch_progress, WatchProgress::Watching) {
-        WatchProgress::Ended(WatchEnding::BootCompleted) => Ok(StatusRelease::AtShutdown),
+    let release = match mem::replace(&mut model.watch_progress, WatchProgress::Watching) {
+        WatchProgress::Ended(WatchEnding::BootCompleted) => StatusRelease::AtShutdown,
         WatchProgress::Ended(WatchEnding::ViewerLeft | WatchEnding::ShellTookOver) => {
-            Ok(StatusRelease::Immediately)
+            StatusRelease::Immediately
         }
-        WatchProgress::Ended(WatchEnding::ViewerFollows) => Ok(StatusRelease::ByFollowingViewer),
+        WatchProgress::Ended(WatchEnding::ViewerFollows) => StatusRelease::ByFollowingViewer,
         WatchProgress::Watching
         | WatchProgress::HandingOver { .. }
         | WatchProgress::SettlingForShell { .. } => {
             unreachable!("the screen loop returns only once the watch has ended")
         }
-    }
+    };
+    runtime.finish_proxy(release).await?;
+    Ok(if proxied {
+        StatusRelease::ByFollowingViewer
+    } else {
+        release
+    })
 }

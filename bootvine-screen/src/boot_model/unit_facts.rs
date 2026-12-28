@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActiveState {
     #[default]
     Unknown,
@@ -12,7 +14,7 @@ pub enum ActiveState {
     Inactive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobResult {
     Done,
     Skipped,
@@ -23,7 +25,7 @@ pub enum JobResult {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeLimit {
     Within(Duration),
     #[default]
@@ -45,7 +47,7 @@ impl TimeLimit {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionTime {
     At(Duration),
     #[default]
@@ -61,14 +63,14 @@ impl TransitionTime {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnitDescription {
     Text(String),
     #[default]
     Missing,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitTimeouts {
     pub start: TimeLimit,
     pub stop: TimeLimit,
@@ -76,7 +78,7 @@ pub struct UnitTimeouts {
     pub job_running: TimeLimit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitFacts {
     pub name: String,
     pub short_name: String,
@@ -87,7 +89,7 @@ pub struct UnitFacts {
     pub timeouts: UnitTimeouts,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub state: ActiveState,
     pub inactive_exit: TransitionTime,
@@ -123,7 +125,7 @@ impl Activity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobType {
     Stop,
     Unknown,
@@ -131,7 +133,7 @@ pub enum JobType {
     Restart,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnitKind {
     Service,
     Target,

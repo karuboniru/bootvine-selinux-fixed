@@ -1,19 +1,35 @@
-// The host prepares its systemd subscription before asking the initrd viewer to
-// release the VT. The socket is bound before switch-root and lives on /run.
-use std::{env, fs, io, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+// The initrd owns the VT for the whole boot. Only the manager feed moves.
+use std::{
+    env, fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use bootvine_screen::boot_model::BootChange;
+use bootvine_screen::{
+    boot_model::{BootChange, ConsolePrompt},
+    phases::{console_handover::DisplayManager, viewer_succession::ConsoleSuccessor},
+    screen_components::{
+        console_claim::ConsoleMessage,
+        password_request::{PasswordAnswer, PasswordRequest},
+        prompt::PromptMessage,
+        screen_application::Message,
+        watch_progress::StatusRelease,
+    },
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::timeout,
 };
 use tracing::info;
+use zeroize::Zeroizing;
 
 pub(super) const RESTORE: &str = "/run/bootvine/restore-after-timeout";
 pub(super) const SOCKET: &str = "/run/bootvine/takeover.sock";
-const REQUEST: &[u8] = b"BOOTVINE/1 TAKE";
-const RELEASED: &[u8] = b"RELEASED";
+const REQUEST: &[u8] = b"BOOTVINE/2 PROXY";
+const ACCEPTED: &[u8] = b"ACCEPTED";
 const HOST_WAIT: Duration = Duration::from_secs(12);
 const IO_WAIT: Duration = Duration::from_secs(2);
 
@@ -26,9 +42,8 @@ pub(super) fn host() -> bool {
         && !Path::new("/etc/initrd-release").exists()
 }
 
-// The old viewer kept drawing while this snapshot was being fetched. Close
-// its phase at release, and keep the boot clock even if StartupFinished raced
-// the initial job query. Job timestamps remain the actual observation times.
+// Close the switch phase at the first snapshot. Keep the boot clock even if
+// StartupFinished raced the initial job query. Preserve job timestamps.
 pub(super) fn align_snapshot(batch: &mut [BootChange], now: Duration) {
     for change in batch {
         if let BootChange::ManagerConnected { at } = change {
@@ -49,7 +64,7 @@ impl Listener {
     }
 
     pub(super) async fn wait(&self) -> io::Result<UnixStream> {
-        info!("animating the root switch until the host viewer is ready");
+        info!("animating the root switch until the host systemd proxy is ready");
         timeout(HOST_WAIT, async {
             loop {
                 let (mut peer, _) = self.0.accept().await?;
@@ -59,6 +74,8 @@ impl Listener {
                         Ok(Ok(()))
                     )
                 {
+                    timeout(IO_WAIT, peer.write_all(ACCEPTED)).await??;
+                    info!("connected to host systemd proxy");
                     return Ok(peer);
                 }
             }
@@ -88,13 +105,7 @@ async fn expect(peer: &mut UnixStream, token: &[u8]) -> io::Result<()> {
     }
 }
 
-pub(super) async fn release(mut peer: UnixStream) -> io::Result<()> {
-    timeout(IO_WAIT, peer.write_all(RELEASED)).await??;
-    info!("released the console to the host viewer");
-    Ok(())
-}
-
-pub(super) async fn take() -> io::Result<bool> {
+pub(super) async fn connect() -> io::Result<Option<UnixStream>> {
     timeout(IO_WAIT, async {
         let mut peer = match UnixStream::connect(SOCKET).await {
             Err(e)
@@ -103,7 +114,7 @@ pub(super) async fn take() -> io::Result<bool> {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                return Ok(false);
+                return Ok(None);
             }
             result => result?,
         };
@@ -114,9 +125,79 @@ pub(super) async fn take() -> io::Result<bool> {
             ));
         }
         peer.write_all(REQUEST).await?;
-        expect(&mut peer, RELEASED).await?;
-        info!("received the console from the initrd viewer");
-        Ok(true)
+        expect(&mut peer, ACCEPTED).await?;
+        info!("serving initrd viewer");
+        Ok(Some(peer))
+    })
+    .await?
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Request {
+    Answer(PathBuf, PasswordAnswer),
+    Successor,
+    Display,
+    Finish(StatusRelease),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Event {
+    Boot(Vec<BootChange>),
+    Passwords(Vec<PasswordRequest>),
+    Prompt(ConsolePrompt),
+    Delivered(PathBuf, bool),
+    Successor(ConsoleSuccessor),
+    Display(DisplayManager),
+}
+
+impl From<Event> for Message {
+    fn from(event: Event) -> Self {
+        match event {
+            Event::Boot(batch) => Self::Boot(batch),
+            Event::Passwords(list) => Self::PasswordRequestsListed(list),
+            Event::Prompt(prompt) => Self::Console(ConsoleMessage::PromptChanged(prompt)),
+            Event::Delivered(file, true) => Self::Prompt(PromptMessage::AnswerDelivered(file)),
+            Event::Delivered(file, false) => Self::Prompt(PromptMessage::AnswerUndelivered(file)),
+            Event::Successor(answer) => Self::ConsoleSuccessorAnswered(answer),
+            Event::Display(answer) => Self::DisplayManagerAnswered(answer),
+        }
+    }
+}
+
+// Bound allocations and stalled transfers. Idle boots may legitimately wait
+// indefinitely for user input, so only time out after a frame has started.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+pub(super) async fn send<T: Serialize>(
+    writer: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+) -> io::Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| io::ErrorKind::InvalidData)?);
+    if bytes.len() > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let length = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    timeout(IO_WAIT, async {
+        writer.write_u32(length).await?;
+        writer.write_all(&bytes).await
+    })
+    .await?
+}
+
+pub(super) async fn receive<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<T> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header[..1]).await?;
+    timeout(IO_WAIT, async {
+        reader.read_exact(&mut header[1..]).await?;
+        let length = u32::from_be_bytes(header) as usize;
+        if length > MAX_FRAME {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Zeroizing::new(vec![0; length]);
+        reader.read_exact(&mut bytes).await?;
+        serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
     })
     .await?
 }
@@ -147,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn request_precedes_release_and_invalid_frames_fail_closed() {
+    fn request_precedes_acceptance_and_invalid_frames_fail_closed() {
         crate::console_session::saved_console_state::console_runtime()
             .unwrap()
             .block_on(async {
@@ -155,25 +236,67 @@ mod tests {
                 join(
                     async {
                         expect(&mut old, REQUEST).await.unwrap();
-                        release(old).await.unwrap();
+                        old.write_all(ACCEPTED).await.unwrap();
                     },
                     async {
                         new.write_all(REQUEST).await.unwrap();
-                        expect(&mut new, RELEASED).await.unwrap();
+                        expect(&mut new, ACCEPTED).await.unwrap();
                     },
                 )
                 .await;
                 let (mut a, mut b) = UnixStream::pair().unwrap();
                 a.write_all(b"BADFRAME").await.unwrap();
                 assert_eq!(
-                    expect(&mut b, RELEASED).await.unwrap_err().kind(),
+                    expect(&mut b, ACCEPTED).await.unwrap_err().kind(),
                     io::ErrorKind::InvalidData
                 );
                 drop(a);
                 assert_eq!(
-                    expect(&mut b, RELEASED).await.unwrap_err().kind(),
+                    expect(&mut b, ACCEPTED).await.unwrap_err().kind(),
                     io::ErrorKind::UnexpectedEof
                 );
+            });
+    }
+
+    #[test]
+    fn bidirectional_stream_keeps_batch_boundaries_and_password_replies() {
+        crate::console_session::saved_console_state::console_runtime().unwrap().block_on(async {
+            let (mut viewer, mut host) = UnixStream::pair().unwrap();
+            let changes = vec![BootChange::ManagerConnected { at: Duration::from_millis(3123) },
+                BootChange::SetRoot("default.target".into()), BootChange::BootFinished];
+            send(&mut host, &Event::Boot(changes.clone())).await.unwrap();
+            send(&mut host, &Event::Passwords(Vec::new())).await.unwrap();
+            assert!(matches!(receive::<Event>(&mut viewer).await.unwrap(), Event::Boot(batch) if batch == changes));
+            assert!(matches!(receive::<Event>(&mut viewer).await.unwrap(), Event::Passwords(list) if list.is_empty()));
+            let file = PathBuf::from("/run/systemd/ask-password/ask.test");
+            let answer = PasswordAnswer { socket: "/run/systemd/ask-password/sck.test".into(), passphrase: "sample-密码".into() };
+            send(&mut viewer, &Request::Answer(file.clone(), answer.clone())).await.unwrap();
+            assert!(matches!(receive::<Request>(&mut host).await.unwrap(), Request::Answer(path, reply) if path == file && reply == answer));
+            send(&mut viewer, &Request::Finish(StatusRelease::Immediately)).await.unwrap();
+            assert!(matches!(receive::<Request>(&mut host).await.unwrap(), Request::Finish(StatusRelease::Immediately)));
+        });
+    }
+
+    #[test]
+    fn rejects_oversized_malformed_and_truncated_frames() {
+        crate::console_session::saved_console_state::console_runtime()
+            .unwrap()
+            .block_on(async {
+                for (bytes, kind) in [
+                    (&[255, 255, 255, 255][..], io::ErrorKind::InvalidData),
+                    (&[0, 0, 0, 1, b'?'][..], io::ErrorKind::InvalidData),
+                    (&[0, 0, 0, 2, b'{'][..], io::ErrorKind::UnexpectedEof),
+                    (&[][..], io::ErrorKind::UnexpectedEof),
+                ] {
+                    assert_eq!(
+                        receive::<Event>(&mut &bytes[..])
+                            .await
+                            .err()
+                            .unwrap()
+                            .kind(),
+                        kind
+                    );
+                }
             });
     }
 }
