@@ -4,12 +4,19 @@ use ratatui_core::{buffer::Buffer, layout::Rect, widgets::Widget};
 
 use crate::{
     boot_model::{
-        BootChange, BootTracker, FinishedPhase, JobResult, Phase, boot_origin::BootOrigin,
+        BootChange, BootTracker, FinishedPhase, JobResult, Phase, Scope, boot_origin::BootOrigin,
     },
     boot_test_fixtures::{queue_unit, test_vocabulary, waiting},
     boot_view::{BootView, ScreenLook, ShownPrompt},
     phases::viewer_succession::CarriedPhases,
-    screen_components::boot_screen::BootScreen,
+    screen_components::{
+        boot_screen::BootScreen,
+        component::{Component, Viewed},
+        console_claim::{ConsoleClaim, Foreground, MarkerPresence, OwnConsole},
+        prompt::Prompt,
+        screen_application::{BootWatch, Message, ScreenView, Subscription},
+        watch_progress::WatchProgress,
+    },
     screen_glyphs::Glyphs,
     screen_settings::{color_scheme::Colors, config_file::Timing},
 };
@@ -98,12 +105,112 @@ fn a_following_viewer_keeps_the_rows_of_earlier_phases() {
         finished_phases: leaving_viewer.finished_phases,
     });
     assert_eq!(following_viewer.phase, Phase::RealRootSwitch);
+    assert_eq!(following_viewer.screen_clock(Duration::ZERO), seconds(3));
     following_viewer.apply(vec![BootChange::ManagerConnected { at: seconds(4) }]);
     assert_eq!(
         finished_labels(&following_viewer),
         ["Initrd: systemd-modules-load", "Initrd", "Root switch"]
     );
     assert_eq!(following_viewer.tally().done, 2);
+}
+
+#[test]
+fn the_root_switch_keeps_animating_until_a_following_viewer_connects() {
+    let watching = |state, now| BootWatch {
+        boot_screen: BootScreen::new(state, Timing::default(), now),
+        boot_origin: BootOrigin::default(),
+        screen_colors: Colors::default(),
+        watch_scope: Scope::System,
+        password_prompt: Prompt::default(),
+        console_claim: ConsoleClaim::new(
+            OwnConsole::Virtual(12),
+            Foreground::Holding,
+            MarkerPresence::Absent,
+            Default::default(),
+        ),
+        watch_progress: WatchProgress::Watching,
+    };
+    let draw = |watcher: &BootWatch, now| {
+        assert!(watcher.subscriptions().contains(&Subscription::FrameTicks));
+        let ScreenView::Boot(view) = watcher.view(now) else {
+            panic!("the viewer is drawing boot frames");
+        };
+        frame_rows(view, 24)
+    };
+    let mut initrd = watching(
+        BootTracker::new(Phase::InitrdModuleLoading, &test_vocabulary()),
+        seconds(2),
+    );
+    let switch_started = seconds(3);
+    let _ = initrd.update(
+        Message::Boot(vec![BootChange::SwitchRoot { at: switch_started }]),
+        switch_started,
+    );
+
+    let first_tick = Duration::from_millis(4100);
+    let _ = initrd.update(Message::Tick, first_tick);
+    let first_frame = draw(&initrd, first_tick);
+    assert!(first_frame[0].ends_with("4.1s"));
+    assert!(
+        first_frame
+            .iter()
+            .any(|row| { row.contains("Root switch /") && row.trim_end().ends_with("1.10s") })
+    );
+
+    let handoff_at = Duration::from_millis(8200);
+    let _ = initrd.update(Message::Tick, handoff_at);
+    let last_frame = draw(&initrd, handoff_at);
+    assert!(last_frame[0].ends_with("8.2s"));
+    assert!(
+        last_frame
+            .iter()
+            .any(|row| { row.contains("Root switch -") && row.trim_end().ends_with("5.20s") })
+    );
+    let glyphs = &initrd.console_claim.console_look.glyph_table;
+    let running_label = format!("{} Root switch", glyphs.running_mark);
+    let bar_length = |rows: &[String]| {
+        rows.iter()
+            .find(|row| row.contains(&running_label))
+            .expect("the root switch is growing on the timeline")
+            .matches(glyphs.bead)
+            .count()
+    };
+    assert!(bar_length(&last_frame) > bar_length(&first_frame));
+
+    let mut carried = BootTracker::new(Phase::StageTwoModuleLoading, &test_vocabulary());
+    carried.carry_phases(CarriedPhases {
+        finished_phases: initrd.boot_screen.boot_tracker.finished_phases.clone(),
+    });
+    let mut host = watching(carried, handoff_at);
+    assert_eq!(draw(&host, handoff_at), last_frame);
+    let host_tick = seconds(9);
+    let _ = host.update(Message::Tick, host_tick);
+    assert!(draw(&host, host_tick)[0].ends_with("9.0s"));
+
+    let connected = seconds(10);
+    let _ = host.update(
+        Message::Boot(vec![
+            BootChange::ManagerConnected { at: connected },
+            BootChange::SetOrigin(Duration::ZERO),
+        ]),
+        connected,
+    );
+    let frame = draw(&host, connected);
+    assert!(frame[0].ends_with("10.0s"));
+    assert!(
+        frame
+            .iter()
+            .any(|row| row.contains("Root switch (0 units)"))
+    );
+    let root_switch = host
+        .boot_screen
+        .boot_tracker
+        .finished_phases
+        .last()
+        .expect("the host connection finished the root switch");
+    assert_eq!(root_switch.phase, Phase::RealRootSwitch);
+    assert_eq!(root_switch.started_at, switch_started);
+    assert_eq!(root_switch.reached_at, connected);
 }
 
 #[test]
@@ -141,9 +248,7 @@ fn labels_of_earlier_versions_still_name_a_phase() {
 fn drawn_rows(state: &BootTracker, now: Duration, screen_height: u16) -> Vec<String> {
     let mut boot_screen = BootScreen::new(state.clone(), Timing::default(), now);
     boot_screen.project(now);
-    let area = Rect::new(0, 0, 120, screen_height);
-    let mut drawn = Buffer::empty(area);
-    BootView {
+    let view = BootView {
         boot_tracker: &boot_screen.boot_tracker,
         boot_projection: boot_screen.boot_projection(),
         screen_timing: &boot_screen.screen_timing,
@@ -154,8 +259,14 @@ fn drawn_rows(state: &BootTracker, now: Duration, screen_height: u16) -> Vec<Str
         drawn_at: now,
         boot_origin: &BootOrigin::default(),
         password_prompt: ShownPrompt::Hidden,
-    }
-    .render(area, &mut drawn);
+    };
+    frame_rows(view, screen_height)
+}
+
+fn frame_rows(view: BootView<'_>, screen_height: u16) -> Vec<String> {
+    let area = Rect::new(0, 0, 120, screen_height);
+    let mut drawn = Buffer::empty(area);
+    view.render(area, &mut drawn);
     area.rows()
         .map(|row| {
             row.columns()

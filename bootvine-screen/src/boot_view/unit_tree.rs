@@ -176,7 +176,7 @@ enum PhasePlacement {
     OverTheTable,
 }
 
-fn spinner_at(now: Duration, frames: &'static [&'static str]) -> &'static str {
+pub(super) fn spinner_at(now: Duration, frames: &'static [&'static str]) -> &'static str {
     let steps = now.as_millis() / SPINNER_STEP.as_millis();
     let frame_count = u128::try_from(frames.len()).expect("a frame count fits in u128");
     frames[usize::try_from(steps % frame_count).expect("a frame index fits in usize")]

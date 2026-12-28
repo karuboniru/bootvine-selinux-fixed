@@ -35,10 +35,17 @@ impl BootTracker {
             .into_iter()
             .filter(|finished_phase| finished_phase.phase < starting_phase)
             .collect();
-        let root_switch_left_open = self
+        self.latest_report = self
             .finished_phases
-            .last()
-            .is_some_and(|last_carried| last_carried.phase == Phase::InitrdStartup);
+            .iter()
+            .map(|finished_phase| finished_phase.reached_at)
+            .fold(self.latest_report, Duration::max);
+        let root_switch_left_open = self.finished_phases.last().is_some_and(|last_carried| {
+            matches!(
+                last_carried.phase,
+                Phase::InitrdModuleLoading | Phase::InitrdStartup
+            )
+        });
         if root_switch_left_open && starting_phase == Phase::StageTwoModuleLoading {
             self.phase = Phase::RealRootSwitch;
         }

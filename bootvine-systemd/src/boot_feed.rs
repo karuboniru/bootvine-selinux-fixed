@@ -227,6 +227,11 @@ impl BusFeed {
         let socket_directory = DirectoryWatch::open(PRIVATE_SOCKET_DIRECTORY);
         match self.open_watched(attempt).await {
             Ok(changes) => vec![Ok(changes)],
+            Err(LinkFailure::Disconnected)
+                if std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd") =>
+            {
+                self.lose_connection()
+            }
             Err(error) if Instant::now() < deadline => {
                 debug!(error = %error, "systemd is not reachable yet, trying again");
                 match reconnect_opportunity(socket_directory).await {
@@ -247,13 +252,29 @@ impl BusFeed {
     fn lose_connection(&mut self) -> Vec<FeedBatch> {
         let at = monotonic_now();
         let tracker = &mut self.tracker;
+        if std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd")
+            && matches!(
+                tracker.phase,
+                Phase::InitrdModuleLoading | Phase::InitrdStartup
+            )
+            && matches!(tracker.root_switch, RootSwitch::NotQueued)
+            && std::path::Path::new("/sysroot/usr/lib/os-release").is_file()
+            && let Ok(root) = crate::phases::real_root_switch::Sysroot::hold()
+        {
+            // A disconnect can preempt delivery of the switch-root JobNew.
+            tracker.root_switch = RootSwitch::Queued(root);
+        }
         match tracker.follow_root_switch() {
             Err(error) => {
                 self.link = Link::Finished;
                 vec![Err(LinkFailure::from(error).into())]
             }
             Ok(RootSwitchOutcome::EnteredNewRoot) => {
-                self.link = Link::connecting(ConnectAttempt::Again);
+                self.link = if std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd") {
+                    Link::Finished
+                } else {
+                    Link::connecting(ConnectAttempt::Again)
+                };
                 vec![Ok(vec![BootChange::SwitchRoot { at }])]
             }
             Ok(RootSwitchOutcome::NotQueued) if tracker.phase == Phase::SystemShutdown => {
@@ -275,6 +296,11 @@ enum FeedWakeReason<JournalRead> {
 }
 
 impl BootTracker {
+    fn preparing_handoff(&self) -> bool {
+        matches!(self.root_switch, RootSwitch::Queued(_))
+            && std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd")
+    }
+
     async fn wait_for_bus_or_journal(
         &mut self,
         connection: &mut BusConnection,
@@ -310,6 +336,11 @@ impl BootTracker {
         match connection.take_signals()? {
             SignalBatch::Open(signals) => {
                 self.arm_root_switch(queued_units(&signals))?;
+                // The last JobNew can precede a reset in the middle of any
+                // property call. Stop issuing RPCs as soon as we have the root.
+                if self.preparing_handoff() {
+                    return Err(LinkFailure::Disconnected);
+                }
                 let mut changes = self
                     .collect_changes(connection, signals, async |tracker, connection, signal| {
                         tracker.changes_for(connection, signal).await
@@ -396,6 +427,9 @@ impl BootTracker {
             .filter(|job| shutting_down || matches!(job.kind, JobType::Start | JobType::Restart))
             .collect();
         self.arm_root_switch(jobs.iter().map(|job| job.unit.as_str()))?;
+        if self.preparing_handoff() {
+            return Err(LinkFailure::Disconnected);
+        }
         let requested_root = self.requested_root(connection).await?;
         let boot_progress = self.boot_progress_changes(connection, attempt).await?;
         let tracked_root = self.track(connection, &requested_root).await?;

@@ -25,7 +25,7 @@ use super::{
     unit_count,
 };
 use crate::{
-    boot_model::{FinishedPhase, FinishedRun, RunOutcome},
+    boot_model::{FinishedPhase, FinishedRun, Phase, RunOutcome},
     screen_glyphs::{Glyphs, GrowingTip},
     screen_settings::color_scheme::TimelineColors,
 };
@@ -52,6 +52,7 @@ pub(super) struct Timeline<'a> {
     pub origin: Duration,
     pub now: Duration,
     pub root_switches: Vec<Duration>,
+    pub current_phase: Phase,
     pub finished_phases: &'a [FinishedPhase],
     pub finished: Vec<&'a FinishedRun>,
     pub running: Vec<RunningRun<'a>>,
@@ -86,10 +87,22 @@ pub(super) fn timeline_room(area: Rect) -> TimelineRoom {
 }
 
 impl Timeline<'_> {
+    fn running_root_switch(&self) -> Option<Duration> {
+        if self.current_phase == Phase::RealRootSwitch {
+            self.root_switches.last().copied()
+        } else {
+            None
+        }
+    }
+
+    fn fixed_rows(&self) -> usize {
+        self.finished_phases.len()
+            + usize::from(self.running_root_switch().is_some())
+            + self.running.len()
+    }
+
     pub(super) fn height(&self) -> u16 {
-        let entries = self.finished_phases.len()
-            + self.finished.len().min(SLOWEST_RUNS_SHOWN)
-            + self.running.len();
+        let entries = self.fixed_rows() + self.finished.len().min(SLOWEST_RUNS_SHOWN);
         if entries == 0 {
             return 0;
         }
@@ -99,7 +112,7 @@ impl Timeline<'_> {
     }
 
     fn finished_that_fit(&self, entry_area: Rect) -> Vec<&FinishedRun> {
-        let fixed_rows = u16::try_from(self.finished_phases.len() + self.running.len())
+        let fixed_rows = u16::try_from(self.fixed_rows())
             .expect("a boot has fewer phases and running units than a terminal has rows");
         let [_, finished_area] =
             entry_area.layout(&Layout::vertical([Length(fixed_rows), Fill(1)]));
@@ -247,6 +260,16 @@ impl Widget for Timeline<'_> {
             .finished_phases
             .iter()
             .map(|row| self.phase_entry(row))
+            .chain(self.running_root_switch().map(|started_at| {
+                self.running_entry(
+                    &RunningRun {
+                        label: Phase::RealRootSwitch.label(),
+                        queued_at: started_at,
+                        since: started_at,
+                    },
+                    name_area.width,
+                )
+            }))
             .chain(
                 self.finished_that_fit(entry_labels_area)
                     .into_iter()

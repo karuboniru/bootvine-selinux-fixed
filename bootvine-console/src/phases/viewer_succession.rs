@@ -45,6 +45,13 @@ pub(crate) fn recorded_finished_phases() -> Result<CarriedPhases, ConsoleSession
     Ok(toml::from_str(&recorded)?)
 }
 
+pub(crate) fn previous_terminal() -> Option<u16> {
+    let recorded = fs::read_to_string(EARLIER_TERMINAL_RECORD).ok()?;
+    let previous = recorded.trim().parse().ok()?;
+    fs::remove_file(EARLIER_TERMINAL_RECORD).ok()?;
+    Some(previous)
+}
+
 pub(crate) struct EarlierTerminal {
     own_terminal: File,
     earlier: u16,

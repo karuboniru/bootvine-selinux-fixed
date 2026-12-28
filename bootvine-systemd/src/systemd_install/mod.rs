@@ -51,6 +51,11 @@ pub(crate) const PACKAGED_UNITS: [PackagedUnit; 2] = [
     },
 ];
 
+const INITRD_UNIT: PackagedUnit = PackagedUnit {
+    name: "bootvine-initrd.service",
+    contents: include_str!("../../system-files/systemd/bootvine-initrd.service"),
+};
+
 const RESUME_DROP_IN: PackagedUnit = PackagedUnit {
     name: "systemd-hibernate-resume.service.d/bootvine.conf",
     contents: include_str!(
@@ -196,7 +201,7 @@ fn unit_path(prefix: &Path, unit_name: &str) -> PathBuf {
 pub(crate) fn packaged_files(prefix: &Path, binary_path: &str) -> Vec<PackagedFile> {
     PACKAGED_UNITS
         .iter()
-        .chain(once(&RESUME_DROP_IN))
+        .chain([&INITRD_UNIT, &RESUME_DROP_IN])
         .map(|unit| PackagedFile {
             destination: unit_path(prefix, unit.name),
             contents: unit.contents.replace(PACKAGED_BINARY_PATH, binary_path),
@@ -305,6 +310,16 @@ pub(crate) fn health_findings(
         })
         .map(initrd_hook_check)
         .collect::<Result<Vec<_>, _>>()?;
+    let initrd_unit_finding = hook_checks
+        .iter()
+        .any(|hook_check| {
+            matches!(
+                hook_check.finding,
+                SystemdHealthFinding::InitramfsHook(InitramfsHook::DracutModuleInstalled)
+            )
+        })
+        .then(|| installed_unit_finding(&INITRD_UNIT, running_version))
+        .transpose()?;
     let initrd_setup = if hook_checks
         .iter()
         .any(|hook_check| hook_check.initrd_setup == InitrdSetup::Prepared)
@@ -321,6 +336,7 @@ pub(crate) fn health_findings(
     Ok(unit_findings
         .into_iter()
         .flatten()
+        .chain(initrd_unit_finding)
         .chain(hook_checks.into_iter().map(|hook_check| hook_check.finding))
         .chain(once(initrd_run_finding))
         .chain(console_findings)

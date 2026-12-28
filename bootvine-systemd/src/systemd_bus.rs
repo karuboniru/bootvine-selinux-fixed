@@ -256,6 +256,15 @@ impl BusConnection {
                 CallProgress::Answered(call_answer) => return Ok(call_answer),
                 CallProgress::SignalArrived(signal_arrival) => {
                     self.keep_arrived_signal(signal_arrival)?;
+                    // A pending property read can outlive the initrd manager.
+                    // Surface switch-root immediately instead of timing out
+                    // while the corresponding JobNew is buffered.
+                    if let Some(Signal::JobNew { unit, .. }) = self.early_signals.last()
+                        && unit == crate::phases::real_root_switch::SWITCH_ROOT_UNIT
+                        && std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd")
+                    {
+                        return Err(LinkFailure::Disconnected);
+                    }
                 }
             }
         }

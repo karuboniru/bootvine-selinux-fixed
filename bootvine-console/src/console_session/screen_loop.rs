@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use bootvine_screen::boot_model::BootChange;
 use bootvine_screen::screen_components::{
     component::{Component, Viewed},
     console_claim::{ConsoleMessage, Refresh},
@@ -178,9 +179,10 @@ where
     ConsoleSessionError: From<Console::Error>,
 {
     let ScreenInputs { batches, messages } = inputs;
+    let initrd = super::handoff::initrd();
     let mut batches = pin!(batches.fuse());
     let mut messages = pin!(messages.fuse());
-    let mut pending_commands = FuturesUnordered::new();
+    let mut pending_commands = FuturesUnordered::<Finishing>::new();
     let mut watched_request = WatchedRequest::Nothing;
     let mut abandonments = FuturesUnordered::new();
     loop {
@@ -197,38 +199,59 @@ where
             }
         }
         let mut wakeup = pin!(next_wakeup(&wanted, clock()));
-        let arrived = poll_fn(|context| -> Poll<Result<Vec<Message>, Failure>> {
-            let mut arrived = Vec::new();
-            let mut deliver = |batch: Result<Vec<Message>, Failure>| -> Result<(), Failure> {
-                arrived.extend(batch?);
-                Ok(())
-            };
-            let commands_delivered =
-                ready_items(&mut pending_commands, context).try_for_each(&mut deliver);
-            let delivered = commands_delivered
-                .and_then(|()| ready_items(&mut batches, context).try_for_each(&mut deliver));
-            let abandoned: Result<Vec<()>, Failure> =
-                ready_items(&mut abandonments, context).collect();
-            let abandoned = match delivered.and(abandoned) {
-                Err(error) => return Poll::Ready(Err(error)),
-                Ok(abandoned) => abandoned,
-            };
-            arrived.extend(ready_items(&mut messages, context).take(INPUT_BATCH));
-            if let WatchedRequest::Asked { file, .. } = &watched_request
-                && !abandoned.is_empty()
-            {
-                arrived.push(Message::Prompt(PromptMessage::Abandoned(file.clone())));
-            }
-            if let Poll::Ready(message) = wakeup.as_mut().poll(context) {
-                arrived.push(message);
-            }
-            if arrived.is_empty() {
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(arrived))
-            }
-        })
+        let arrived = poll_fn(
+            |context| -> Poll<Result<ControlFlow<Vec<Message>, Vec<Message>>, Failure>> {
+                let mut arrived = Vec::new();
+                for command in ready_items(&mut pending_commands, context) {
+                    arrived.extend(command?);
+                }
+                for batch in ready_items(&mut batches, context) {
+                    let batch = batch?;
+                    // Stop draining immediately. An obsolete password or VT watch
+                    // could fail while its underlying mount is being moved.
+                    if initrd
+                        && let [Message::Boot(changes)] = batch.as_slice()
+                        && matches!(changes.as_slice(), [BootChange::SwitchRoot { .. }])
+                    {
+                        return Poll::Ready(Ok(ControlFlow::Break(batch)));
+                    }
+                    arrived.extend(batch);
+                }
+                let abandoned: Result<Vec<()>, Failure> =
+                    ready_items(&mut abandonments, context).collect();
+                let abandoned = match abandoned {
+                    Err(error) => return Poll::Ready(Err(error)),
+                    Ok(abandoned) => abandoned,
+                };
+                arrived.extend(ready_items(&mut messages, context).take(INPUT_BATCH));
+                if let WatchedRequest::Asked { file, .. } = &watched_request
+                    && !abandoned.is_empty()
+                {
+                    arrived.push(Message::Prompt(PromptMessage::Abandoned(file.clone())));
+                }
+                if let Poll::Ready(message) = wakeup.as_mut().poll(context) {
+                    arrived.push(message);
+                }
+                if arrived.is_empty() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(ControlFlow::Continue(arrived)))
+                }
+            },
+        )
         .await?;
+        // During the mount move /proc and /run may not yet be reachable
+        // under the new root. Retain the open terminal and monotonic clock,
+        // but skip the normal phase change's OS and printk probes.
+        let arrived = match arrived {
+            ControlFlow::Break(switch) => {
+                for message in switch {
+                    let _ = model.update(message, clock());
+                }
+                return Ok(());
+            }
+            ControlFlow::Continue(arrived) => arrived,
+        };
         let continuation =
             deliver_messages(model, &mut perform, &clock, &pending_commands, arrived);
         match continuation {
@@ -240,7 +263,7 @@ where
     }
 }
 
-fn draw_screen<Console: Backend>(
+pub(super) fn draw_screen<Console: Backend>(
     model: &mut BootWatch,
     now: Duration,
     drawn: &mut impl FnMut(),

@@ -65,6 +65,11 @@ pub(crate) async fn restore_status_after_watch<Failure: From<LinkError>>(
             .await
             .map_err(LinkError::from)?,
         Ok(StatusRelease::ByFollowingViewer) => {}
+        // On failure PID 1 runs ExecStopPost in the host domain. The old
+        // process cannot subscribe or reset the host manager after switch-root.
+        Err(error) if std::env::var("BOOTVINE_HANDOFF").as_deref() == Ok("initrd") => {
+            return Err(error);
+        }
         Err(watch_error) => {
             async {
                 termination_or_boot_finish(&mut terminated).await?;

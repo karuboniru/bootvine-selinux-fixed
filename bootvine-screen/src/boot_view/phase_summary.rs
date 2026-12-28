@@ -13,7 +13,7 @@ use super::{
     RUNNING_ELAPSED,
     screen_spacing::{COLUMN_GAP_WIDTH, TEXT_ROW_HEIGHT, text_width},
     unit_count,
-    unit_tree::{Columns, TIMEOUT_HEADER, TreeConnectors, UnitLabels},
+    unit_tree::{Columns, TIMEOUT_HEADER, TreeConnectors, UnitLabels, spinner_at},
 };
 use crate::{
     boot_model::{BootTracker, Phase, Root, RunEnding},
@@ -129,7 +129,12 @@ impl PhaseSummary<'_> {
                     .fg(self.colors.branches),
                 self.state.phase.label().fg(self.colors.current).bold(),
                 if self.state.root == Root::Unresolved {
-                    format!(" {} {AWAITING_MANAGER}", self.glyphs.separator).fg(self.colors.current)
+                    let divider = if self.state.phase == Phase::RealRootSwitch {
+                        spinner_at(self.now, self.glyphs.spinner)
+                    } else {
+                        self.glyphs.separator
+                    };
+                    format!(" {divider} {AWAITING_MANAGER}").fg(self.colors.current)
                 } else {
                     Span::default()
                 },

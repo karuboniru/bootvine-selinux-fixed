@@ -1,6 +1,7 @@
 pub mod console_takeover;
 #[cfg(feature = "fontconfig")]
 pub mod fontconfig_library;
+mod handoff;
 #[cfg(feature = "fontconfig")]
 pub mod initrd_font_files;
 pub mod live_runtime;

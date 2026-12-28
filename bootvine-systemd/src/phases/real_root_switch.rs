@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::{boot_feed::BootTracker, link_error::LinkFailure};
 
 const SYSROOT: &str = "/sysroot";
-const SWITCH_ROOT_UNIT: &str = "initrd-switch-root.service";
+pub(crate) const SWITCH_ROOT_UNIT: &str = "initrd-switch-root.service";
 pub(crate) const INITRD_RELEASE: &str = "/etc/initrd-release";
 
 pub(crate) struct Sysroot {

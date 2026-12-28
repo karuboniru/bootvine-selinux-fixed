@@ -27,7 +27,10 @@ pub enum StatusOutputRestore {
 
 pub fn save_console_state() -> Result<(), ConsoleSessionError> {
     fs::create_dir_all(BOOTVINE_RUNTIME_DIRECTORY)?;
-    fs::write(SAVED_KERNEL_CONSOLE_LEVEL, console_level()?)?;
+    // Preserve the value from before either viewer quieted printk.
+    if !super::handoff::host() || !std::path::Path::new(super::handoff::SOCKET).try_exists()? {
+        fs::write(SAVED_KERNEL_CONSOLE_LEVEL, console_level()?)?;
+    }
     Ok(())
 }
 
@@ -72,6 +75,17 @@ pub fn restore_console_state<Manager: ServiceManager>(
     service_manager: &Manager,
     status_output_restore: StatusOutputRestore,
 ) -> Result<(), Manager::ManagerError> {
+    let mut status_output_restore = status_output_restore;
+    if super::handoff::initrd()
+        && env::var(SERVICE_RESULT_VARIABLE).as_deref() == Ok(CLEAN_SERVICE_RESULT)
+        && !std::path::Path::new("/etc/initrd-release").exists()
+    {
+        match fs::remove_file(super::handoff::RESTORE) {
+            Ok(()) => status_output_restore = StatusOutputRestore::Always,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(ConsoleSessionError::from(error).into()),
+        }
+    }
     if env::var(SERVICE_RESULT_VARIABLE).as_deref() != Ok(CLEAN_SERVICE_RESULT) {
         drop(HostedReturn::recorded().map_err(ConsoleSessionError::from)?);
     }

@@ -99,6 +99,8 @@ impl BootView<'_> {
     }
 
     fn timeline(&self) -> Timeline<'_> {
+        let running_root_switch = (self.boot_tracker.phase == Phase::RealRootSwitch)
+            .then(|| self.boot_tracker.phase_started_at());
         let mut running: Vec<RunningRun> = BootTreeNode::depth_first(&self.boot_projection.forest)
             .filter_map(|node| match node {
                 BootTreeNode::Unit {
@@ -126,7 +128,9 @@ impl BootView<'_> {
                 .iter()
                 .filter(|finished_phase| finished_phase.phase == Phase::RealRootSwitch)
                 .map(|root_switch| root_switch.started_at)
+                .chain(running_root_switch)
                 .collect(),
+            current_phase: self.boot_tracker.phase,
             finished_phases: &self.boot_tracker.finished_phases,
             finished: self
                 .boot_tracker
@@ -150,14 +154,10 @@ impl Widget for BootView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let forest = &self.boot_projection.forest;
         let pending_count = BootTreeNode::depth_first(forest).count();
+        let timeline = self.timeline();
         let header = Header {
             origin: self.boot_origin,
-            total: if self
-                .boot_tracker
-                .finished_phases
-                .iter()
-                .all(|finished_phase| finished_phase.phase != Phase::RealRootSwitch)
-            {
+            total: if timeline.root_switches.is_empty() {
                 TotalTime::Hidden
             } else {
                 TotalTime::Shown(
@@ -175,7 +175,6 @@ impl Widget for BootView<'_> {
             colors: &self.screen_look.screen_colors.phases,
             glyphs: &self.screen_look.glyph_table,
         };
-        let timeline = self.timeline();
         let failure_panel = failures_with_own_cause(self.boot_tracker, &self.screen_look);
         let footer = Footer {
             tally: self.boot_tracker.tally(),

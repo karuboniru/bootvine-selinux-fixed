@@ -1,7 +1,7 @@
 use std::{future::Future, path::PathBuf, rc::Rc};
 
 use bootvine_screen::{
-    boot_model::{BootTracker, ConsolePrompt, Phase, RootRequest, Scope},
+    boot_model::{BootChange, BootTracker, ConsolePrompt, Phase, Scope},
     boot_view::console_palette::{ConsoleLook, ConsolePalette},
     screen_components::{
         boot_screen::BootScreen,
@@ -91,7 +91,6 @@ pub fn hosted_console_look() -> Result<ConsoleLook, TerminalFontError> {
 pub struct LiveSettings {
     pub scope: Scope,
     pub phase: Phase,
-    pub target: RootRequest,
     pub colors: Colors,
     pub timing: Timing,
     pub hosted_look: ConsoleLook,
@@ -100,8 +99,6 @@ pub struct LiveSettings {
 pub struct LiveRuntime<Manager: ServiceManager> {
     service_manager: Manager,
     scope: Scope,
-    phase: Phase,
-    target: RootRequest,
     stdin_terminal: StdinTerminal,
     held_terminal: HeldTerminal,
     kernel: KernelConsole,
@@ -201,8 +198,6 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         let runtime = Self {
             service_manager,
             scope: settings.scope,
-            phase: settings.phase,
-            target: settings.target,
             stdin_terminal,
             held_terminal,
             kernel,
@@ -292,19 +287,19 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
         }
     }
 
-    pub fn inputs(
+    pub fn inputs<
+        Changes: Stream<Item = Result<Vec<BootChange>, Manager::ManagerError>> + 'static,
+    >(
         &self,
+        changes: Changes,
     ) -> Result<
         ScreenInputs<
-            impl Stream<Item = ManagerMessages<Manager>> + use<Manager>,
-            impl Stream<Item = Message> + use<Manager>,
+            impl Stream<Item = ManagerMessages<Manager>> + use<Manager, Changes>,
+            impl Stream<Item = Message> + use<Manager, Changes>,
         >,
         ConsoleSessionError,
     > {
-        let boot_batches = self
-            .service_manager
-            .boot_changes(self.phase, self.scope, self.target.clone())
-            .map(|batch| batch.map(|changes| vec![Message::Boot(changes)]));
+        let boot_batches = changes.map(|batch| batch.map(|changes| vec![Message::Boot(changes)]));
         let key_batches = key_inputs()?
             .map(|batch| batch.map_err(|error| ConsoleSessionError::from(error).into()));
         let system_batches = match self.scope {
@@ -347,6 +342,15 @@ impl<Manager: ServiceManager> LiveRuntime<Manager> {
                 stream::iter(console_writes).flatten(),
             ),
         })
+    }
+
+    pub(super) fn release_console(&mut self) -> Result<(), ConsoleSessionError> {
+        self.held_terminal.leave_to_following_viewer()?;
+        Ok(())
+    }
+
+    pub(super) fn defer_kernel_restore(&mut self) {
+        self.kernel.pass_to_host();
     }
 
     pub fn own_writes_forgetter(&self) -> impl FnMut() + use<Manager> {

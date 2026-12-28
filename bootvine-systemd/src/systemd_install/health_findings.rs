@@ -55,6 +55,7 @@ pub struct InitrdRunFinding {
 
 pub enum InitramfsConsole {
     WithoutBootvine,
+    FileBackedStdio,
     ConsoleUnitsOrdered,
     ConsoleUnitsBlocked { blocked_units: Vec<String> },
 }
@@ -247,7 +248,10 @@ impl InitrdRunFinding {
                 formatter,
                 "to show the boot from the initrd, see {INSTALL_GUIDE}"
             ),
-            InitrdRun::NotRun => write!(formatter, "reboot, or read journalctl -b -u bootvine"),
+            InitrdRun::NotRun => write!(
+                formatter,
+                "reboot, or read journalctl -b -u bootvine.service -u bootvine-initrd.service"
+            ),
             InitrdRun::RanRunningVersion => Ok(()),
         }
     }
@@ -256,7 +260,7 @@ impl InitrdRunFinding {
 impl InitramfsConsole {
     fn verdict(&self) -> HealthVerdict {
         match self {
-            Self::ConsoleUnitsOrdered => HealthVerdict::Healthy,
+            Self::FileBackedStdio | Self::ConsoleUnitsOrdered => HealthVerdict::Healthy,
             Self::WithoutBootvine => HealthVerdict::Advice,
             Self::ConsoleUnitsBlocked { .. } => HealthVerdict::Unhealthy,
         }
@@ -265,6 +269,10 @@ impl InitramfsConsole {
     fn write_statement(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::WithoutBootvine => write!(formatter, "the initramfs has no bootvine"),
+            Self::FileBackedStdio => write!(
+                formatter,
+                "the initramfs viewer manages its own controlling terminal"
+            ),
             Self::ConsoleUnitsOrdered => write!(
                 formatter,
                 "every unit in the initramfs that reads the console runs before bootvine"
@@ -284,7 +292,7 @@ impl InitramfsConsole {
                 formatter,
                 "{REBUILD_INITRAMFS}; if they remain, report them at {ISSUE_TRACKER}"
             ),
-            Self::ConsoleUnitsOrdered => Ok(()),
+            Self::FileBackedStdio | Self::ConsoleUnitsOrdered => Ok(()),
         }
     }
 }

@@ -71,6 +71,7 @@ impl TryFrom<BorrowedFd<'_>> for StdinTerminal {
 
 pub(super) struct QuietKernelConsole {
     previous_level: String,
+    restore_on_drop: bool,
 }
 
 pub(super) enum KernelConsole {
@@ -91,7 +92,10 @@ impl QuietKernelConsole {
     fn take() -> io::Result<Self> {
         let previous_level = console_level()?;
         fs::write(KERNEL_PRINTK, ALERTS_ONLY)?;
-        Ok(Self { previous_level })
+        Ok(Self {
+            previous_level,
+            restore_on_drop: true,
+        })
     }
 
     fn keep_quiet(&mut self) {
@@ -112,6 +116,12 @@ impl KernelConsole {
             taken => {
                 Self::Quieted(taken.expect("the kernel console level is readable and writable"))
             }
+        }
+    }
+
+    pub(super) fn pass_to_host(&mut self) {
+        if let Self::Quieted(quiet) = self {
+            quiet.restore_on_drop = false;
         }
     }
 
@@ -138,6 +148,9 @@ impl KernelConsole {
 
 impl Drop for QuietKernelConsole {
     fn drop(&mut self) {
+        if !self.restore_on_drop {
+            return;
+        }
         if let Err(error) = fs::write(KERNEL_PRINTK, &self.previous_level) {
             warn!(error = %error, level = %self.previous_level, "could not restore the kernel console level");
         }
@@ -210,6 +223,11 @@ impl ForegroundVt {
         if previous != own {
             activate_virtual_console(stdin(), own)?;
         }
+        let previous = if super::handoff::host() && own == previous {
+            crate::phases::viewer_succession::previous_terminal().unwrap_or(previous)
+        } else {
+            previous
+        };
         Ok(Self { own, previous })
     }
 

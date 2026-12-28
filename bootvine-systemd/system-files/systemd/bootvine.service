@@ -2,23 +2,20 @@
 Description=Live dependency tree of boot jobs
 DefaultDependencies=no
 IgnoreOnIsolate=yes
-After=dracut-cmdline-ask.service breakpoint-pre-udev.service breakpoint-pre-basic.service
-After=breakpoint-pre-mount.service breakpoint-pre-switch-root.service
-Before=display-manager.service shutdown.target emergency.service rescue.service
+Before=sysinit.target display-manager.service shutdown.target emergency.service rescue.service
 Before=dracut-emergency.service
 Conflicts=shutdown.target emergency.service rescue.service dracut-emergency.service
 
 [Service]
 Type=simple
-ExecCondition=/usr/bin/bootvine boot-in-progress
-ExecStartPre=/usr/bin/bootvine save-console-state
+Environment=BOOTVINE_HANDOFF=host
 ExecStart=@/usr/bin/bootvine @bootvine
 ExecStopPost=/usr/bin/bootvine restore-console-state --status-output unless-clean-exit
-StandardInput=tty
-StandardOutput=tty
+StandardInput=file:/dev/tty12
+StandardOutput=file:/dev/tty12
 StandardError=journal
 TTYPath=/dev/tty12
-TTYReset=yes
+TTYReset=no
 TTYVTDisallocate=no
 
 [Install]

@@ -9,13 +9,13 @@ use std::{
 use tracing::warn;
 
 use super::{
-    SystemdInstallError, SystemdProgram,
+    INITRD_UNIT, SystemdInstallError, SystemdProgram,
     health_findings::{InitramfsConsole, SystemdHealthFinding},
     run_program,
 };
 
 const UNIT_DIRECTORIES_IN_INITRAMFS: [&str; 2] = ["usr/lib/systemd/system", "etc/systemd/system"];
-const BOOT_UNIT_IN_INITRAMFS: &str = "usr/lib/systemd/system/bootvine.service";
+const LEGACY_BOOT_UNIT: &str = "bootvine.service";
 
 enum ConsoleUse {
     ReadsConsole,
@@ -87,7 +87,15 @@ fn console_units_in(unit_directory: &Path) -> io::Result<BTreeSet<String>> {
 }
 
 fn console_finding_for(unpacked_initramfs: &Path) -> io::Result<SystemdHealthFinding> {
-    let packed_unit = match fs::read_to_string(unpacked_initramfs.join(BOOT_UNIT_IN_INITRAMFS)) {
+    let unit_directory = unpacked_initramfs.join(UNIT_DIRECTORIES_IN_INITRAMFS[0]);
+    let packed_unit = fs::read_to_string(unit_directory.join(INITRD_UNIT.name)).or_else(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            fs::read_to_string(unit_directory.join(LEGACY_BOOT_UNIT))
+        } else {
+            Err(error)
+        }
+    });
+    let packed_unit = match packed_unit {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(SystemdHealthFinding::InitramfsConsole(
                 InitramfsConsole::WithoutBootvine,
@@ -95,6 +103,11 @@ fn console_finding_for(unpacked_initramfs: &Path) -> io::Result<SystemdHealthFin
         }
         read => read?,
     };
+    if unit_setting(&packed_unit, "StandardInput").is_some_and(|input| input.starts_with("file:")) {
+        return Ok(SystemdHealthFinding::InitramfsConsole(
+            InitramfsConsole::FileBackedStdio,
+        ));
+    }
     let ordered_units = units_ordered_around(&packed_unit);
     let console_units = UNIT_DIRECTORIES_IN_INITRAMFS
         .iter()
@@ -158,8 +171,26 @@ mod tests {
     use crate::systemd_install::PACKAGED_UNITS;
 
     #[test]
-    fn the_shipped_unit_starts_after_the_known_console_units() {
-        let ordered_units = units_ordered_around(PACKAGED_UNITS[0].contents);
+    fn cleanup_helpers_must_not_acquire_and_hang_up_the_shared_vt() {
+        for unit in [INITRD_UNIT.contents, PACKAGED_UNITS[0].contents] {
+            assert_eq!(unit_setting(unit, "StandardInput"), Some("file:/dev/tty12"));
+            assert_eq!(unit_setting(unit, "TTYReset"), Some("no"));
+        }
+    }
+
+    #[test]
+    fn host_subscribes_without_initrd_ordering_or_start_helpers() {
+        let host = PACKAGED_UNITS[0].contents;
+        assert!(host.contains("DefaultDependencies=no"));
+        assert!(host.contains("WantedBy=sysinit.target"));
+        for key in ["After", "ExecStartPre", "ExecCondition"] {
+            assert!(unit_setting(host, key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_initrd_unit_starts_after_the_known_console_units() {
+        let ordered_units = units_ordered_around(INITRD_UNIT.contents);
         [
             "dracut-cmdline-ask.service",
             "breakpoint-pre-udev.service",
